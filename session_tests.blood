@@ -110,3 +110,10 @@ test "PEM fragments stay hidden including multiline body" {
     assert !safe.contains("private-body") && !safe.contains("PRIVATE")
     assert unmask(v,safe) == text
 }
+
+test "a new segment boundary cannot change the second pass" {
+    let v = vault(["abc$","XYZ"])?
+    let m = mask(mut v,"abcXYZ",true)
+    assert mask(mut v,m,false) == m
+    assert unmask(v,m) == "abcXYZ"
+}

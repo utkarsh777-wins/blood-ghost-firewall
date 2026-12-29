@@ -82,7 +82,7 @@ priv fn segment(mut v: Vault, s: str, remember: bool) -> str {
     out
 }
 
-priv fn mask(mut v: Vault, s: str, remember: bool) -> str {
+priv fn pass_once(mut v: Vault, s: str, remember: bool) -> str {
     let out = ""
     let pos: u64 = 0
     while pos < s.len() {
@@ -98,6 +98,20 @@ priv fn mask(mut v: Vault, s: str, remember: bool) -> str {
         pos = end + 2
     }
     out
+}
+
+// A custom anchor can start matching a newly exposed segment boundary.
+// In that case use a single reversible token for the original field.
+priv fn mask(mut v: Vault, s: str, remember: bool) -> str {
+    let before = v.current.len()
+    let masked = pass_once(mut v,s,remember)
+    if masked != s && !s.contains("<<GHOST_") && pass_once(mut v,masked,false) != masked {
+        v.current.truncate(before)
+        let t = token(mut v,s,"FIELD")
+        if remember { v.current.push(t.clone()) }
+        return t
+    }
+    masked
 }
 
 priv fn unmask(v: Vault, s: str) -> str {

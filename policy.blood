@@ -74,7 +74,8 @@ priv fn decide(mut state: Session, p: Policy, call: std.json.Value, now: u64) ->
         (params.get_view("arguments").is_some() && !args.is_object()) || !paths(args,p,false)
     let ticket = p.approvals.len()
     for i in 0..p.approvals.len() {
-        if !state.used.contains(i) && p.approvals[i].name == name && p.approvals[i].arguments == args {
+        if !state.used.contains(i) && p.approvals[i].name == name &&
+            p.approvals[i].arguments == args && !args.encode().contains("<<GHOST_") {
             ticket = i
             break
         }
