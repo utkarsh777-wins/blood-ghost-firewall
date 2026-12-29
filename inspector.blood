@@ -1,0 +1,150 @@
+namespace ghost
+
+@derive(Copy)
+priv enum Nav { Next, Prev, Later, Earlier, Changed, Quit }
+
+priv struct Inspector {
+    events: Vec<Event>,
+    alternatives: Vec<str> = [],
+    index: u64 = 0,
+    page: u64 = 0,
+    pages: u64 = 1,
+    detail: str = "",
+}
+
+// Escape terminal control bytes and keep page offsets in single-cell ASCII.
+priv fn display_text(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b,s,.{ escape_del: true, escape_non_ascii: true })
+    let text = b.to_str() ?? "  "
+    text[1..text.len()-1].clone()
+}
+
+priv fn select_row(mut s: Inspector, index: u64) {
+    s.index = index
+    s.page = 0
+    s.pages = 1
+    if s.events.is_empty() { return }
+    let raw = s.events[index].call.encode()
+    let out = ""
+    for c in raw.chars() {
+        if c >= 32 && c < 127 { out.push_byte(c.to_u8()) }
+        else { out.push(display_text(std.text.from_scalar(c))) }
+    }
+    s.detail = move out
+}
+
+priv fn inspector(move events: Vec<Event>, p: Option<Policy>) -> Inspector {
+    let s = Inspector { events: move events }
+    if p is .Some(config) {
+        let state = Session {}
+        for e in s.events { s.alternatives.push(decision(mut state,config,e.call,e.elapsed_ns)) }
+    }
+    select_row(mut s,0)
+    s
+}
+
+priv fn changed(s: Inspector, i: u64) -> bool {
+    i < s.alternatives.len() && s.events[i].decision != s.alternatives[i]
+}
+
+priv fn navigate(mut s: Inspector, key: Nav) -> tui.Action {
+    let n = s.events.len()
+    match key {
+        .Quit => { return .Quit },
+        .Next => { if s.index+1 < n { select_row(mut s,s.index+1) } },
+        .Prev => { if s.index > 0 { select_row(mut s,s.index-1) } },
+        .Later => { if s.page+1 < s.pages { s.page += 1 } },
+        .Earlier => { if s.page > 0 { s.page -= 1 } },
+        .Changed => {
+            for step in 1..=n {
+                let i = (s.index+step) % n
+                if changed(s,i) { select_row(mut s,i); break }
+            }
+        },
+    }
+    .Redraw
+}
+
+priv fn draw_inspector(mut s: Inspector, mut v: tui.View<Nav>) {
+    let w = v.width().to_u64()
+    let h = v.height().to_u64()
+    if w < 64 || h < 16 { v.text("Resize to 64x16 or larger  |  q quit", .{}); return }
+    let n = s.events.len()
+    let mint = ui.tokens.PackedColor.rgb(90,220,180)
+    let amber = ui.tokens.PackedColor.rgb(255,182,90)
+    let rows = std.num.min(8u64,h/3)
+    let start = if s.index >= rows { s.index+1-rows } else { 0u64 }
+    let width = w/2-3
+    let lines = h-rows-6
+    let size = width*lines
+    s.pages = std.num.max(1u64,(s.detail.len()+size-1)/size)
+    s.page = std.num.min(s.page,s.pages-1)
+    v.col(.{ width: .Fill, height: .Fill }) { mut v =>
+        v.text(" GHOST   /   SESSION TIMELINE     $n events", .{ bold: true, foreground: mint })
+        if n == 0 { v.text(" Empty journal   |   q quit", .{}) }
+        else {
+            v.col(.{ height: .fixed(rows.to_u16()), width: .Fill }) { mut v =>
+                for i in start..std.num.min(start+rows,n) {
+                    let e = s.events[i]
+                    let method = string(e.call,"method")
+                    let name = if method == "tools/call" { string(field(e.call,"params"),"name") } else { method.clone() }
+                    let mark = if changed(s,i) { "*" } else { " " }
+                    let color = if dispatch(e.decision) { mint } else { amber }
+                    v.text("$mark ${i+1}  +${e.elapsed_ns/1000000}ms  [${display_text(e.decision)}]  ${display_text(name)}",
+                        .{ width: .Fill, reverse: i == s.index, foreground: color })
+                }
+            }
+            let e = s.events[s.index]
+            v.row(.{ width: .Fill, height: .Fill }) { mut v =>
+                v.col(.{ width: .Fill, height: .Fill, border: .Rounded, clip: true }) { mut v =>
+                    v.text(" REDACTED REQUEST   ${s.page+1}/${s.pages}", .{ bold: true })
+                    for j in 0..lines {
+                        let lo = s.page*size+j*width
+                        if lo >= s.detail.len() { break }
+                        v.text(s.detail[lo..std.num.min(lo+width,s.detail.len())], .{})
+                    }
+                }
+                v.col(.{ width: .Fill, height: .Fill, border: .Rounded, clip: true }) { mut v =>
+                    v.text(" POLICY DIFF", .{ bold: true })
+                    v.text(" Current  [${display_text(e.decision)}]", .{})
+                    if s.alternatives.is_empty() { v.text(" Add --policy to compare", .{ dim: true }) }
+                    else {
+                        let status = if changed(s,s.index) { "CHANGED" } else { "unchanged" }
+                        v.text(" Replay   [${s.alternatives[s.index]}]", .{ foreground: amber })
+                        v.text(" $status", .{ bold: true })
+                    }
+                    v.text(" Masked   ${e.redacted}", .{})
+                    v.text(" Latency  ${e.latency_ns/1000} us", .{})
+                    v.text(" Status   ${display_text(e.status)}", .{})
+                }
+            }
+            v.text(" j/k select   h/l page   n next change (*)   q quit", .{ dim: true })
+        }
+    }
+}
+
+priv fn keypress(mut s: Inspector, ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('q',0),ev) { return .Quit }
+    if tui.matches_chord(tui.chord('j',0),ev) || tui.matches_chord(tui.chord(terminal.KEY_DOWN,0),ev) { return navigate(mut s,.Next) }
+    if tui.matches_chord(tui.chord('k',0),ev) || tui.matches_chord(tui.chord(terminal.KEY_UP,0),ev) { return navigate(mut s,.Prev) }
+    if tui.matches_chord(tui.chord('l',0),ev) { return navigate(mut s,.Later) }
+    if tui.matches_chord(tui.chord('h',0),ev) { return navigate(mut s,.Earlier) }
+    if tui.matches_chord(tui.chord('n',0),ev) { return navigate(mut s,.Changed) }
+    .None
+}
+
+priv fn interactive(move state: Inspector) needs { std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } fails { Invalid } {
+    let config = tui.RunConfig { title: "Ghost" }
+    let rt = tui.Runtime.new<Nav>(80,24,ui.tokens.Theme.Dark,terminal.caps_from_env(),config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Nav>(16)
+    defer std.sync.Channel.release(inbox)
+    let s = move state
+    let status = tui.run(mut rt,mut s,config,wake,inbox,
+        { mut s, mut v => draw_inspector(mut s,mut v) },
+        { mut s, move msg => navigate(mut s,msg) },
+        { mut s, ev, _ => keypress(mut s,ev) })
+    if status != 0 { fail Invalid {} }
+}

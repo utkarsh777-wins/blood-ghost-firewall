@@ -90,3 +90,39 @@ priv fn decide(mut state: Session, p: Policy, call: std.json.Value, now: u64) ->
     }
     result
 }
+
+// Validate the schema before decoding so duplicate members cannot override a rule.
+priv fn unique_fields(x: std.json.Value) fails { Invalid } {
+    match x {
+        .Object { keys, values } => {
+            let seen: Set<str> = Set.new()
+            for i in 0..keys.len() {
+                if !seen.insert(keys.get(i).clone()) { fail Invalid {} }
+                unique_fields(values.get(i))?
+            }
+        },
+        .List { items } => { for i in 0..items.len() { unique_fields(items.get(i))? } },
+        _ => (),
+    }
+}
+
+priv fn parse_policy(data: str) -> Policy fails { Invalid } {
+    let x = parse(data)?
+    unique_fields(x)?
+    let keys = ["allow","deny","destructive","read_only","require_approval","approvals",
+                "prefixes","path_keys","calls","per_minute","patterns","returns"]
+    if x.len() != keys.len() { fail Invalid {} }
+    for k in keys { if x.get_view(k).is_none() { fail Invalid {} } }
+    let p = std.json.decode<Policy>(data) catch { _ => { fail Invalid {} } }
+    for root in p.prefixes {
+        if !path_ok(root,p) || root.contains("//") || (root != "/" && root.ends_with("/")) { fail Invalid {} }
+    }
+    for path in p.returns {
+        if !path.starts_with("/result/") || path.replace("~0","").replace("~1","").contains("~") { fail Invalid {} }
+    }
+    for a in p.approvals {
+        if a.name.is_empty() || (!a.arguments.is_object() && !a.arguments.is_null()) { fail Invalid {} }
+    }
+    let _ = vault(p.patterns)?
+    p
+}

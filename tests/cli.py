@@ -49,3 +49,39 @@ with tempfile.TemporaryDirectory() as tmp:
     second.write_text(session.read_text()[:-1])
     invoke("inspect", second, ok=False)
     print("CLI round-trip, policy change, pending dispatch and truncation checks passed")
+
+    # Exercise the actual pipe reader across many OS reads, including a partial EOF.
+    limit = 1024 * 1024
+    base = '{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"blocked"}}'
+    exact = base + " " * (limit - len(base) - 1) + "\n"
+    for name, frame, valid in [("exact", exact, True), ("large", " " + exact, False),
+                               ("partial", base, False)]:
+        path = pathlib.Path(tmp, name)
+        reply = invoke("proxy", "--policy", "policy.json", path, "--", "python3",
+                       "tests/mock.py", stdin=frame, ok=valid)
+        if valid:
+            assert json.loads(reply)["id"] == 42
+        else:
+            assert not reply and not path.read_bytes()
+
+    invalid = pathlib.Path(tmp, "invalid.json")
+    invalid.write_text('{"calls":-1}')
+    unused = pathlib.Path(tmp, "unused")
+    invoke("proxy", "--policy", invalid, unused, "--", "python3", "tests/mock.py", ok=False)
+    assert not unused.exists()
+    print("Pipe boundary, partial EOF and invalid policy checks passed")
+
+    peer = """
+import sys, time
+sys.stdin.buffer.readline()
+for part in [b'{"jsonrpc":"2.0","id":7,"result":{"text":"', bytes([0xe9]),
+             bytes([0x9b, 0xaa]), b'"}}', bytes([10])]:
+    sys.stdout.buffer.write(part)
+    sys.stdout.buffer.flush()
+    time.sleep(0.01)
+"""
+    reply = invoke("proxy", "--policy", "policy.json", pathlib.Path(tmp, "fragment"),
+                   "--", "python3", "-c", peer,
+                   stdin='{"jsonrpc":"2.0","id":7,"method":"ping"}\n')
+    assert json.loads(reply)["result"]["text"] == "雪"
+    print("Fragmented upstream UTF-8 response passed")
