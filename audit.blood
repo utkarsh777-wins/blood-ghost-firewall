@@ -42,6 +42,14 @@ priv fn load(path: str) -> Vec<Event> needs { std.sys.Fs } fails { Invalid } {
         previous = checksum(previous,body)
         if row[0..i] != "$previous" { fail Invalid {} }
         let e = std.json.decode<Event>(body) catch { _ => { fail Invalid {} } }
+        // Keep an interrupted final request visible. Otherwise collapse the pair.
+        if !events.is_empty() && events[events.len()-1].status == "pending" {
+            let pending = events.pop() catch { _ => { fail Invalid {} } }
+            if pending.call != e.call || pending.elapsed_ns != e.elapsed_ns ||
+                pending.decision != e.decision || (e.status != "forwarded" && e.status != "transport_error") {
+                fail Invalid {}
+            }
+        } else if e.status == "forwarded" || e.status == "transport_error" { fail Invalid {} }
         events.push(move e)
     }
     events

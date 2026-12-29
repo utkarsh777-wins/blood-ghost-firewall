@@ -16,7 +16,7 @@ priv fn add(mut v: Vault, tag: str, pattern: str) fails { Invalid } {
 
 priv fn vault(custom: Vec<str>) -> Vault fails { Invalid } {
     let v = Vault { rules: [] }
-    add(mut v, "KEY", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----([\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----)?")?
+    add(mut v, "KEY", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*")?
     add(mut v, "BEARER", r"(?i)bearer[ \t]+[A-Za-z0-9._~+/=-]+")?
     add(mut v, "API", r"(sk-|pk-|gh[pousr]_|github_pat_|AKIA|AIza|xox[baprs]-)[A-Za-z0-9_-]{6,}")?
     add(mut v, "API", r"(?i)api[_-]?key[ \t]*[:=][ \t]*[A-Za-z0-9._~+/=-]+")?
@@ -40,11 +40,19 @@ priv struct Hit { lo: u64, hi: u64, rule: u64 }
 
 // Restart one scalar after each start to include self-overlap, e.g. aba in ababa.
 priv fn segment(mut v: Vault, s: str, remember: bool) -> str {
+    // Limit work on very long, densely overlapping input by masking the whole field.
     let hits: Vec<Hit> = []
+    let work: u64 = 0
     for i in 0..v.rules.len() {
         let from: u64 = 0
         while from < s.len() {
             let .Some(span) = regex.find_at(v.rules[i].matcher,s, from) else { break }
+            work += span.hi - span.lo + 1
+            if work > 65536 || hits.len() >= 1024 {
+                let whole = token(mut v,s,"FIELD")
+                if remember { v.current.push(whole.clone()) }
+                return whole
+            }
             if span.hi > span.lo { hits.push(Hit { lo: span.lo, hi: span.hi, rule: i }) }
             if span.hi == s.len() || span.lo >= s.len() { break }
             from = span.lo + 1
@@ -94,6 +102,7 @@ priv fn mask(mut v: Vault, s: str, remember: bool) -> str {
 
 priv fn unmask(v: Vault, s: str) -> str {
     let out = s.clone()
+    if !s.contains("<<GHOST_") { return out }
     for i in 0..v.tokens.len() {
         if v.current.contains(v.tokens[i]) { out = out.replace(v.tokens[i], v.secrets[i]) }
     }

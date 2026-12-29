@@ -43,7 +43,8 @@ priv fn paths(v: std.json.Value, p: Policy, is_path: bool) -> bool {
             if is_path { return false }
             for i in 0..keys.len() {
                 let k = keys.get(i)
-                let flagged = k == "path" || k == "paths" || p.path_keys.contains(k)
+                let lower = std.text.ascii_lower_str(k)
+                let flagged = lower.ends_with("path") || lower.ends_with("paths") || p.path_keys.contains(k)
                 if !paths(values.get(i),p,flagged) { return false }
             }
             true

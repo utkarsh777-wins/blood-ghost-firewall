@@ -83,6 +83,8 @@ priv fn proxy(args: Vec<str>, p: Policy, path: str)
         let event = Event { timestamp_ns: wall, elapsed_ns: start-origin, call: move call,
             redacted: safe != x.encode(), decision: move action, latency_ns: 0, status: "blocked" }
         if dispatch(event.decision) {
+            event.status = "pending"
+            append(mut journal,fd,event)?
             exchange(mut child,mut output,mut v,p,event.call) catch {
                 _ => {
                     event.status = "transport_error"

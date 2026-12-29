@@ -1,0 +1,60 @@
+namespace ghost
+
+@derive(Copy)
+priv struct Firewall {}
+@derive(Copy, Eq, Hash)
+priv struct ModelState { spent: u64, forbidden: bool, over: bool }
+
+impl verify.Model<ModelState,u64> for Firewall {
+    fn init(_m: Self, mut out: Vec<ModelState>) {
+        out.push(ModelState { spent: 0, forbidden: false, over: false })
+    }
+    fn actions(_m: Self, _s: ModelState, mut out: Vec<u64>) {
+        for i in 0..16 { out.push(i) }
+    }
+    fn step(_m: Self, s: ModelState, a: u64) -> Option<ModelState> {
+        let denied = a % 2 == 1
+        let destructive = a / 2 % 2 == 1
+        let approved = a / 4 % 2 == 1
+        let limited = a >= 8
+        let sent = dispatch(gate(denied,destructive,approved,s.spent,3,limited))
+        .Some(ModelState {
+            spent: if sent && s.spent < 3 { s.spent + 1 } else { s.spent },
+            forbidden: sent && (denied || (destructive && !approved) || limited),
+            over: sent && s.spent == 3,
+        })
+    }
+    fn check(_m: Self, s: ModelState, mut broken: Vec<verify.FailureId>) {
+        if s.forbidden { broken.push(verify.FailureId.invariant("dispatch",.Custom("forbidden"))) }
+        if s.over { broken.push(verify.FailureId.invariant("budget",.Custom("exhausted"))) }
+    }
+}
+
+impl verify.Named<u64> for Firewall {
+    fn action_name(_m: Self, a: u64) -> str { "call-$a" }
+}
+
+test "dispatch safety and absorbing exhausted budget" {
+    let proof = verify.spec<Firewall,ModelState,u64>(Firewall {}).try_explore(.{ name: "dispatch" })
+    if proof.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states == 4
+        assert edges == 64
+    } else { assert false }
+}
+
+test "secret spans shrink without leaks and round trip" (seed: u64, mut t: std.Tape) {
+    let v = vault(["abc","bcd","aba","PIN[0-9]+"])?
+    let secrets = ["abcd","ababa","PIN${t.pick(10000)}","sk-ABCDEFGH","Bearer abc.def","a$seed@b.org","-----BEGIN PRIVATE KEY-----"]
+    let raw = "雪 "
+    let chosen: Vec<str> = []
+    for _ in 0..(1+t.pick(7)) {
+        let item = secrets[t.pick(secrets.len())]
+        chosen.push(item.clone())
+        raw.push(item)
+        if t.pick(2) == 1 { raw.push(" / ") }
+    }
+    let safe = mask(mut v,raw,true)
+    for item in chosen { assert !safe.contains(item) }
+    assert mask(mut v,safe,false) == safe
+    assert unmask(v,safe) == raw
+}
