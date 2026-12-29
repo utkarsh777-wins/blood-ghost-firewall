@@ -1,0 +1,75 @@
+namespace ghost
+
+@derive(std.Json)
+priv struct Event {
+    timestamp_ns: i64,
+    elapsed_ns: u64,
+    call: std.json.Value,
+    redacted: bool,
+    decision: str,
+    latency_ns: u64,
+    status: str,
+}
+
+@derive(Copy)
+priv struct Journal { previous: u64 = 1 }
+
+// Chained Adler-32, for accidental damage only.
+priv fn checksum(previous: u64, data: str) -> u64 {
+    let a = previous % 65536
+    let b = previous / 65536
+    for i in 0..data.len() {
+        a = (a + data.byte(i).to_u64()) % 65521
+        b = (b + a) % 65521
+    }
+    b * 65536 + a
+}
+
+priv fn append(mut journal: Journal, fd: std.os.Fd, event: Event) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.json.encode(event)
+    journal.previous = checksum(journal.previous,data)
+    std.sys.Fs.write_all(fd,"${journal.previous}\t$data\n")?
+}
+
+priv fn load(path: str) -> Vec<Event> needs { std.sys.Fs } fails { Invalid } {
+    let data = std.sys.Fs.read_text(path) catch { _ => { fail Invalid {} } }
+    if !data.is_empty() && !data.ends_with("\n") { fail Invalid {} }
+    let events: Vec<Event> = []
+    let previous: u64 = 1
+    for row in data.lines() {
+        let i = row.find("\t") catch { _ => { fail Invalid {} } }
+        let body = row[i+1..row.len()]
+        previous = checksum(previous,body)
+        if row[0..i] != "$previous" { fail Invalid {} }
+        let e = std.json.decode<Event>(body) catch { _ => { fail Invalid {} } }
+        events.push(move e)
+    }
+    events
+}
+
+priv fn replay(events: Vec<Event>, p: Policy) -> Vec<Event> {
+    let state = Session {}
+    let out: Vec<Event> = []
+    for e in events {
+        let action = decision(mut state,p,e.call,e.elapsed_ns)
+        out.push(Event { timestamp_ns: e.timestamp_ns, elapsed_ns: e.elapsed_ns, call: e.call.clone(),
+            redacted: e.redacted, decision: move action, latency_ns: 0, status: "replay" })
+    }
+    out
+}
+
+priv fn summary(events: Vec<Event>, i: u64) -> str {
+    if i >= events.len() { return "missing" }
+    let e = events[i]
+    "${e.decision} ${e.redacted} ${e.call.encode()}"
+}
+
+priv fn diff(a: Vec<Event>, b: Vec<Event>) -> str {
+    let out = ""
+    for i in 0..std.num.max(a.len(), b.len()) {
+        let left = summary(a,i)
+        let right = summary(b,i)
+        if left != right { out.push("${i+1} - $left\n${i+1} + $right\n") }
+    }
+    out
+}

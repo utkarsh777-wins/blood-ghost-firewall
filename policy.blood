@@ -1,0 +1,90 @@
+namespace ghost
+
+@derive(std.Json)
+priv struct Approval { name: str, arguments: std.json.Value }
+
+@derive(std.Json)
+priv struct Policy {
+    allow: Vec<str>,
+    deny: Vec<str>,
+    destructive: Vec<str>,
+    read_only: bool,
+    require_approval: bool,
+    approvals: Vec<Approval>,
+    prefixes: Vec<str>,
+    path_keys: Vec<str>,
+    calls: u64,
+    per_minute: u64,
+    patterns: Vec<str>,
+    returns: Vec<str>,
+}
+
+priv struct Session {
+    times: Vec<u64> = [],
+    used: Vec<u64> = [],
+}
+
+priv fn path_ok(s: str, p: Policy) -> bool {
+    if !s.starts_with("/") || s.contains("\\") || s.contains("\0") || s.contains("<<GHOST_") { return false }
+    for part in s.split("/") { if part == ".." || part == "." { return false } }
+    for root in p.prefixes {
+        if root.starts_with("/") && (root == "/" || s == root || s.starts_with("$root/")) { return true }
+    }
+    false
+}
+
+priv fn paths(v: std.json.Value, p: Policy, is_path: bool) -> bool {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() { if !paths(items.get(i),p,is_path) { return false } }
+            true
+        },
+        .Object { keys, values } => {
+            if is_path { return false }
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                let flagged = k == "path" || k == "paths" || p.path_keys.contains(k)
+                if !paths(values.get(i),p,flagged) { return false }
+            }
+            true
+        },
+        .Str { value } => !is_path || path_ok(value,p),
+        _ => !is_path,
+    }
+}
+
+priv fn gate(blocked: bool, requires_approval: bool, approved: bool, spent: u64, limit: u64, throttled: bool) -> str {
+    if blocked { return "deny" }
+    if spent >= limit { return "budget" }
+    if throttled { return "rate" }
+    if requires_approval && !approved { return "approval_required" }
+    if requires_approval { "approve" } else { "allow" }
+}
+
+priv fn dispatch(decision: str) -> bool { decision == "allow" || decision == "approve" }
+
+priv fn decide(mut state: Session, p: Policy, call: std.json.Value, now: u64) -> str {
+    let params = field(call,"params")
+    let name = string(params,"name")
+    let args = field(params,"arguments")
+    let destructive = p.destructive.contains(name)
+    let blocked = name.is_empty() || name.contains("<<GHOST_") || !p.allow.contains(name) ||
+        p.deny.contains(name) || (p.read_only && destructive) ||
+        (params.get_view("arguments").is_some() && !args.is_object()) || !paths(args,p,false)
+    let ticket = p.approvals.len()
+    for i in 0..p.approvals.len() {
+        if !state.used.contains(i) && p.approvals[i].name == name && p.approvals[i].arguments == args {
+            ticket = i
+            break
+        }
+    }
+    let count: u64 = 0
+    for t in state.times { if now < t || now - t < 60000000000 { count += 1 } }
+    let result = gate(blocked, destructive && p.require_approval, ticket < p.approvals.len(),
+        state.times.len(), p.calls, count >= p.per_minute)
+    if dispatch(result) {
+        state.times.push(now)
+        if result == "approve" { state.used.push(ticket) }
+    }
+    result
+}

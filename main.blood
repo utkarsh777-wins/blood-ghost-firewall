@@ -1,9 +1,8 @@
 namespace ghost
 
+@derive(Copy)
 priv struct Invalid {}
 
-@derive(std.Json)
-priv struct Policy { allow: Vec<str> }
 
 priv fn field(v: std.json.Value, key: str) -> std.json.Value {
     v.get(key) ?? std.json.Value.Null
@@ -13,63 +12,127 @@ priv fn string(v: std.json.Value, key: str) -> str {
     field(v, key).as_str() ?? ""
 }
 
-priv fn permitted(v: std.json.Value, p: Policy) -> bool {
-    string(v, "jsonrpc") == "2.0" && string(v, "method") == "tools/call" &&
-        p.allow.contains(string(field(v, "params"), "name"))
-}
 
-priv fn line(mut child: std.sys.IoChild, upstream: bool, mut pending: str) -> Option<str>
+priv struct Reader { buf: std.bytes.Bytes, offset: u64 = 0 }
+
+priv fn line(mut child: std.sys.IoChild, upstream: bool, mut r: Reader) -> Option<str>
     needs { std.sys.Stdio } fails { std.sys.IoError, Invalid } {
     while true {
-        let end = pending.find("\n") ?? pending.len()
-        if end < pending.len() {
-            let s = pending[0..end].clone()
-            pending = pending[end + 1..pending.len()].clone()
-            return .Some(s)
+        while r.offset < r.buf.len() {
+            if r.offset >= 1048576 { fail Invalid {} }
+            if r.buf.view_of()[r.offset] == 10 {
+                let s = std.text.from_utf8_slice(r.buf.view_range(0,r.offset)) catch { _ => { fail Invalid {} } }
+                let rest = std.bytes.Bytes.new()
+                rest.push_bytes(r.buf.view_range(r.offset+1,r.buf.len()))
+                r.buf = move rest
+                r.offset = 0
+                return .Some(s)
+            }
+            r.offset += 1
         }
-        if pending.len() > 1048576 { fail Invalid {} }
-        let b = std.bytes.Bytes.new()
-        let n = if upstream { child.read_stdout_within(mut b, 30000000000)? } else { std.sys.Stdio.read_in(mut b)? }
-        if n == 0 { return .None }
-        pending.push(b.to_str() catch { _ => { fail Invalid {} } })
+        let n = if upstream { child.read_stdout_within(mut r.buf, 30000000000)? } else { std.sys.Stdio.read_in(mut r.buf)? }
+        if n == 0 {
+            if r.offset != 0 { fail Invalid {} }
+            return .None
+        }
     }
     .None
 }
 
-priv fn proxy(args: Vec<str>, p: Policy) needs { std.sys.Stdio, std.sys.Process } fails { Invalid, std.sys.IoError } {
+priv fn exchange(mut child: std.sys.IoChild, mut reader: Reader, mut v: Vault, p: Policy, call: std.json.Value)
+    needs { std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    child.write_all("${call.encode()}\n")?
+    if call.get_view("id").is_none() { return }
+    while true {
+        let .Some(raw) = line(mut child,true,mut reader)? else { fail Invalid {} }
+        let x = parse(raw)?
+        if string(x,"jsonrpc") != "2.0" { fail Invalid {} }
+        let notice = x.get_view("id").is_none() && string(x,"method").starts_with("notifications/")
+        if !notice && (field(x,"id") != field(call,"id") || x.get_view("method").is_some() ||
+            x.get_view("result").is_some() == x.get_view("error").is_some()) { fail Invalid {} }
+        if notice && (x.get_view("result").is_some() || x.get_view("error").is_some()) { fail Invalid {} }
+        let safe = transform(mut v,x,p,"",false)?
+        std.sys.Stdio.write_out("$safe\n")?
+        if !notice { return }
+    }
+}
+
+priv fn proxy(args: Vec<str>, p: Policy, path: str)
+    needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Invalid, std.sys.IoError } {
+    let v = vault(p.patterns)?
+    let fd = std.sys.Fs.open(path,.CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
     let opts = std.sys.SpawnOptions.piped()
     opts.stderr = .Null
     let child = std.sys.spawn_io(std.sys.argv_command(args), opts)?
     defer std.sys.IoChild.abort(move child)
-    let input = ""
-    let output = ""
+    let input = Reader { buf: std.bytes.Bytes.new() }
+    let output = Reader { buf: std.bytes.Bytes.new() }
+    let journal = Journal {}
+    let state = Session {}
+    let origin = std.sys.Clock.now()
     while true {
-        let .Some(raw) = line(mut child, false, mut input)? else { return }
-        let v = std.json.Value.parse(raw) catch { _ => { fail Invalid {} } }
-        let id = field(v, "id").encode()
-        if !permitted(v,p) {
-            std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32001,\"message\":\"denied\"}}\n")?
-            continue
+        let .Some(raw) = line(mut child,false,mut input)? else { return }
+        let start = std.sys.Clock.now()
+        let wall = std.sys.Clock.wall().ns
+        v.current.clear()
+        let x = parse(raw)?
+        let safe = transform(mut v,x,p,"",true)?
+        let call = parse(safe)?
+        let action = decision(mut state,p,call,start-origin)
+        let event = Event { timestamp_ns: wall, elapsed_ns: start-origin, call: move call,
+            redacted: safe != x.encode(), decision: move action, latency_ns: 0, status: "blocked" }
+        if dispatch(event.decision) {
+            exchange(mut child,mut output,mut v,p,event.call) catch {
+                _ => {
+                    event.status = "transport_error"
+                    event.latency_ns = std.sys.Clock.now()-start
+                    append(mut journal,fd,event)?
+                    fail Invalid {}
+                }
+            }
+            event.status = "forwarded"
+        } else if x.get_view("id").is_some() {
+            let id = field(event.call,"id").encode()
+            std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32001,\"message\":\"${event.decision}\"}}\n")?
         }
-        child.write_all("$raw\n")?
-        let .Some(response) = line(mut child, true, mut output)? else { fail Invalid {} }
-        std.sys.Stdio.write_out("$response\n")?
+        event.latency_ns = std.sys.Clock.now()-start
+        append(mut journal,fd,event)?
     }
+}
+
+priv fn policy(path: str) -> Policy needs { std.sys.Fs } fails { Invalid } {
+    let data = std.sys.Fs.read_text(path) catch { _ => { fail Invalid {} } }
+    std.json.decode<Policy>(data) catch { _ => { fail Invalid {} } }
+}
+
+priv fn run(a: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { Invalid, std.sys.IoError } {
+    if a.len() >= 6 && a[0] == "proxy" && a[1] == "--policy" && a[4] == "--" {
+        proxy(a.slice(5,a.len()),policy(a[2])?,a[3])?
+    } else if a.len() == 4 && a[0] == "replay" && a[1] == "--policy" {
+        let entries = replay(load(a[3])?,policy(a[2])?)
+        let prev: u64 = 1
+        for e in entries {
+            let body = std.json.encode(e)
+            prev = checksum(prev,body)
+            std.sys.Stdio.write_out("$prev\t$body\n")?
+        }
+    } else if a.len() == 2 && a[0] == "inspect" {
+        for e in load(a[1])? { std.sys.Stdio.write_out("${std.json.encode(e)}\n")? }
+    } else if a.len() == 3 && a[0] == "diff" {
+        std.sys.Stdio.write_out(diff(load(a[1])?,load(a[2])?))?
+    } else { fail Invalid {} }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let a = std.os.args()
-        if a.len() < 3 || a[0] != "proxy" { return 2 }
-        let data = std.sys.Fs.read_text(a[1]) catch { _ => { return 2 } }
-        let p = std.json.decode<Policy>(data) catch { _ => { return 2 } }
-        proxy(a.slice(2,a.len()), p) catch { _ => { return 1 } }
+        run(std.os.args()) catch {
+            _ => {
+                std.sys.Stdio.eprintln("ghost: invalid input, policy, journal or transport failure")
+                return 1
+            }
+        }
         0
     }
-}
-
-test "allowlist" {
-    let v = std.json.Value.parse(r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"read"}}"#)?
-    assert permitted(v, Policy { allow: ["read"] })
-    assert !permitted(v, Policy { allow: [] })
 }

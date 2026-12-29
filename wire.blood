@@ -1,0 +1,60 @@
+namespace ghost
+
+priv fn parse(raw: str) -> std.json.Value fails { Invalid } {
+    let _ = mcp.JsonObject.parse(raw) catch { _ => { fail Invalid {} } }
+    std.json.Value.parse(raw) catch { _ => { fail Invalid {} } }
+}
+
+// Build JSON from decoded values. Reject ambiguous keys instead of changing routing.
+priv fn transform(mut v: Vault, x: std.json.Value, p: Policy, path: str, request: bool) -> str fails { Invalid } {
+    match x {
+        .Str { value } => {
+            if request && value.contains("<<GHOST_") { fail Invalid {} }
+            let safe = mask(mut v,value,request)
+            if !request && path.starts_with("/result/") && p.returns.contains(path) {
+                return std.json.encode(unmask(v,safe))
+            }
+            std.json.encode(safe)
+        },
+        .List { items } => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                out.push(transform(mut v,items.get(i),p,"$path/$i",request)?)
+            }
+            out.push("]")
+            out
+        },
+        .Object { keys, values } => {
+            let out = "{"
+            let seen: Set<str> = Set.new()
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                if !seen.insert(k.clone()) || k.contains("<<GHOST_") || mask(mut v,k,false) != k { fail Invalid {} }
+                if i > 0 { out.push(",") }
+                out.push(std.json.encode(k))
+                out.push(":")
+                let part = k.replace("~","~0").replace("/","~1")
+                out.push(transform(mut v,values.get(i),p,"$path/$part",request)?)
+            }
+            out.push("}")
+            out
+        },
+        _ => x.encode(),
+    }
+}
+
+priv fn control(method: str) -> bool {
+    method == "initialize" || method == "ping" || method == "tools/list" || method == "server/discover"
+}
+
+priv fn decision(mut state: Session, p: Policy, x: std.json.Value, now: u64) -> str {
+    let method = string(x,"method")
+    if string(x,"jsonrpc") != "2.0" || x.get_view("result").is_some() || x.get_view("error").is_some() { return "deny" }
+    let id = field(x,"id")
+    if x.get_view("id").is_none() && method == "notifications/initialized" { return "allow" }
+    if !id.is_str() && !id.is_number() { return "deny" }
+    if control(method) { return "allow" }
+    if method != "tools/call" { return "deny" }
+    decide(mut state,p,x,now)
+}
