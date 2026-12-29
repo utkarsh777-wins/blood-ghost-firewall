@@ -1,0 +1,75 @@
+namespace ghost
+
+priv struct Invalid {}
+
+@derive(std.Json)
+priv struct Policy { allow: Vec<str> }
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? std.json.Value.Null
+}
+
+priv fn string(v: std.json.Value, key: str) -> str {
+    field(v, key).as_str() ?? ""
+}
+
+priv fn permitted(v: std.json.Value, p: Policy) -> bool {
+    string(v, "jsonrpc") == "2.0" && string(v, "method") == "tools/call" &&
+        p.allow.contains(string(field(v, "params"), "name"))
+}
+
+priv fn line(mut child: std.sys.IoChild, upstream: bool, mut pending: str) -> Option<str>
+    needs { std.sys.Stdio } fails { std.sys.IoError, Invalid } {
+    while true {
+        let end = pending.find("\n") ?? pending.len()
+        if end < pending.len() {
+            let s = pending[0..end].clone()
+            pending = pending[end + 1..pending.len()].clone()
+            return .Some(s)
+        }
+        if pending.len() > 1048576 { fail Invalid {} }
+        let b = std.bytes.Bytes.new()
+        let n = if upstream { child.read_stdout_within(mut b, 30000000000)? } else { std.sys.Stdio.read_in(mut b)? }
+        if n == 0 { return .None }
+        pending.push(b.to_str() catch { _ => { fail Invalid {} } })
+    }
+    .None
+}
+
+priv fn proxy(args: Vec<str>, p: Policy) needs { std.sys.Stdio, std.sys.Process } fails { Invalid, std.sys.IoError } {
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Null
+    let child = std.sys.spawn_io(std.sys.argv_command(args), opts)?
+    defer std.sys.IoChild.abort(move child)
+    let input = ""
+    let output = ""
+    while true {
+        let .Some(raw) = line(mut child, false, mut input)? else { return }
+        let v = std.json.Value.parse(raw) catch { _ => { fail Invalid {} } }
+        let id = field(v, "id").encode()
+        if !permitted(v,p) {
+            std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32001,\"message\":\"denied\"}}\n")?
+            continue
+        }
+        child.write_all("$raw\n")?
+        let .Some(response) = line(mut child, true, mut output)? else { fail Invalid {} }
+        std.sys.Stdio.write_out("$response\n")?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() < 3 || a[0] != "proxy" { return 2 }
+        let data = std.sys.Fs.read_text(a[1]) catch { _ => { return 2 } }
+        let p = std.json.decode<Policy>(data) catch { _ => { return 2 } }
+        proxy(a.slice(2,a.len()), p) catch { _ => { return 1 } }
+        0
+    }
+}
+
+test "allowlist" {
+    let v = std.json.Value.parse(r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"read"}}"#)?
+    assert permitted(v, Policy { allow: ["read"] })
+    assert !permitted(v, Policy { allow: [] })
+}
