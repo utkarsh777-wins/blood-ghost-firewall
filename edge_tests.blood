@@ -1,0 +1,76 @@
+namespace ghost
+
+test "fragmented UTF8 JSON-RPC and coalesced frames" {
+    let r = Reader { buf: std.bytes.Bytes.new() }
+    let body = r#"{"jsonrpc":"2.0","id":"雪","method":"ping"}"#
+    for i in 0..body.len() {
+        r.buf.push_byte(body.byte(i))
+        assert frame(mut r)?.is_none()
+    }
+    r.buf.push_str("\n$body\r\n")
+    assert frame(mut r)? == .Some(body.clone())
+    assert frame(mut r)? == .Some("$body\r")
+    assert frame(mut r)?.is_none()
+    r.buf.push_byte(255)
+    r.buf.push_byte(10)
+    assert (try frame(mut r)).is_err()
+}
+
+test "one MiB includes the delimiter" {
+    let r = Reader { buf: std.bytes.Bytes.new() }
+    let prefix = r#"{"jsonrpc":"2.0","method":"ping","id":""#
+    let padding = std.text.repeat("a",1048576-prefix.len()-3)
+    r.buf.push_str("$prefix$padding\"}\n")
+    let .Some(raw) = frame(mut r)? else { assert false; return }
+    assert string(parse(raw)?,"id").len() == padding.len()
+    r.buf.push_str("$prefix${padding}a\"}\n")
+    assert (try frame(mut r)).is_err()
+}
+
+test "reject malformed policies before starting any transport" {
+    let good = std.json.encode(fixture())
+    assert parse_policy(good)?.calls == 2
+    for bad in ["{","{}", "null",good.replace("\"calls\":2","\"calls\":-1"),
+                good.replace("\"calls\":2","\"calls\":1,\"calls\":2"),
+                good.replace("\"calls\"","\"typo\""),good.replace("/work","/work/../escape"),
+                good.replace("/result/content","/error/content"),good.replace("ID-[0-9]{5}","["),
+                good.replace("\"read_only\":false","\"read_only\":\"no\"")] {
+        assert (try parse_policy(bad)).is_err()
+    }
+}
+
+test "headless timeline navigation replay diff and paging" {
+    let events: Vec<Event> = []
+    for name in ["read","echo"] {
+        let call = parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":{\"text\":\"${std.text.repeat("z",800)}\"}}}")?
+        events.push(Event { timestamp_ns: 0, elapsed_ns: 0, latency_ns: 10, decision: "allow",
+                            status: "forwarded", redacted: false, call: move call })
+    }
+    let s = inspector(move events,.Some(fixture()))
+    let app = tui.TestApp.new<Nav>(90,24)
+    app.draw { mut v => draw_inspector(mut s,mut v) }
+    assert app.contains("REDACTED REQUEST") && app.contains("POLICY DIFF")
+    assert app.contains("[allow]") && app.contains("echo")
+    let _ = navigate(mut s,.Prev)
+    assert s.index == 0
+    let _ = navigate(mut s,.Later)
+    assert s.page == 1
+    let _ = navigate(mut s,.Changed)
+    assert s.index == 1 && s.page == 0
+    let _ = navigate(mut s,.Next)
+    assert s.index == 1
+    app.draw { mut v => draw_inspector(mut s,mut v) }
+    assert app.contains("CHANGED") && app.contains("[rate]")
+    assert navigate(mut s,.Quit) is .Quit
+}
+
+test "empty journal navigation and small terminal" {
+    let s = inspector([],.None)
+    let _ = navigate(mut s,.Changed)
+    let app = tui.TestApp.new<Nav>(80,20)
+    app.draw { mut v => draw_inspector(mut s,mut v) }
+    assert app.contains("Empty journal")
+    let small = tui.TestApp.new<Nav>(40,8)
+    small.draw { mut v => draw_inspector(mut s,mut v) }
+    assert small.contains("Resize")
+}

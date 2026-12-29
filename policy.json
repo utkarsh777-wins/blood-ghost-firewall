@@ -1,0 +1,14 @@
+{
+  "allow": ["read", "delete", "echo"],
+  "deny": [],
+  "destructive": ["delete"],
+  "read_only": false,
+  "require_approval": true,
+  "approvals": [],
+  "prefixes": ["/work"],
+  "path_keys": ["file", "filename", "directory", "source", "destination"],
+  "calls": 100,
+  "per_minute": 20,
+  "patterns": ["ID-[0-9]{5}"],
+  "returns": ["/result/content/0/text"]
+}

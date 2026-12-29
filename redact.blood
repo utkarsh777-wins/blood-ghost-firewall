@@ -1,0 +1,133 @@
+namespace ghost
+
+priv struct Rule { tag: str, matcher: regex.Matcher }
+priv struct Vault {
+    rules: Vec<Rule>,
+    secrets: Vec<str> = [],
+    tokens: Vec<str> = [],
+    current: Vec<str> = [],
+}
+
+priv fn add(mut v: Vault, tag: str, pattern: str) fails { Invalid } {
+    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions { longest: true, budget: .Runtime }) catch { _ => { fail Invalid {} } }
+    if regex.is_match(matcher,"") { fail Invalid {} }
+    v.rules.push(Rule { tag: tag.clone(), matcher: move matcher })
+}
+
+priv fn vault(custom: Vec<str>) -> Vault fails { Invalid } {
+    let v = Vault { rules: [] }
+    add(mut v, "KEY", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*")?
+    add(mut v, "BEARER", r"(?i)bearer[ \t]+[A-Za-z0-9._~+/=-]+")?
+    add(mut v, "API", r"(sk-|pk-|gh[pousr]_|github_pat_|AKIA|AIza|xox[baprs]-)[A-Za-z0-9_-]{6,}")?
+    add(mut v, "API", r"(?i)api[_-]?key[ \t]*[:=][ \t]*[A-Za-z0-9._~+/=-]+")?
+    add(mut v, "EMAIL", r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")?
+    for pattern in custom { add(mut v, "CUSTOM", pattern)? }
+    v
+}
+
+priv fn token(mut v: Vault, secret: str, tag: str) -> str {
+    for i in 0..v.secrets.len() {
+        if v.secrets[i] == secret { return v.tokens[i].clone() }
+    }
+    let t = "<<GHOST_${tag}_${v.tokens.len() + 1}>>"
+    v.secrets.push(secret.clone())
+    v.tokens.push(t.clone())
+    t
+}
+
+@derive(Copy)
+priv struct Hit { lo: u64, hi: u64, rule: u64 }
+
+// Restart one scalar after each start to include self-overlap, e.g. aba in ababa.
+priv fn segment(mut v: Vault, s: str, remember: bool) -> str {
+    // Limit work on very long, densely overlapping input by masking the whole field.
+    let hits: Vec<Hit> = []
+    let work: u64 = 0
+    for i in 0..v.rules.len() {
+        let from: u64 = 0
+        while from < s.len() {
+            let .Some(span) = regex.find_at(v.rules[i].matcher,s, from) else { break }
+            work += span.hi - span.lo + 1
+            if work > 65536 || hits.len() >= 1024 {
+                let whole = token(mut v,s,"FIELD")
+                if remember { v.current.push(whole.clone()) }
+                return whole
+            }
+            if span.hi > span.lo { hits.push(Hit { lo: span.lo, hi: span.hi, rule: i }) }
+            if span.hi == s.len() || span.lo >= s.len() { break }
+            from = span.lo + 1
+            while !s.is_char_boundary(from) { from += 1 }
+        }
+    }
+    hits.sort_by { a,b => if a.lo < b.lo { .Less } else if a.lo > b.lo { .Greater } else { .Equal } }
+    let out = ""
+    let pos: u64 = 0
+    let i: u64 = 0
+    while i < hits.len() {
+        let lo = hits[i].lo
+        let hi = hits[i].hi
+        let tag = v.rules[hits[i].rule].tag.clone()
+        i += 1
+        while i < hits.len() && hits[i].lo < hi {
+            hi = std.num.max(hi, hits[i].hi)
+            i += 1
+        }
+        out.push(s[pos..lo])
+        let t = token(mut v, s[lo..hi].clone(), tag)
+        out.push(t)
+        if remember { v.current.push(t.clone()) }
+        pos = hi
+    }
+    out.push(s[pos..s.len()])
+    out
+}
+
+priv fn pass_once(mut v: Vault, s: str, remember: bool) -> str {
+    let out = ""
+    let pos: u64 = 0
+    while pos < s.len() {
+        let start = s.find_from("<<GHOST_",pos) ?? s.len()
+        out.push(segment(mut v, s[pos..start].clone(), remember))
+        if start == s.len() { break }
+        let end = s.find_from(">>",start) ?? s.len()
+        if end == s.len() || !v.tokens.contains(s[start..end + 2]) {
+            out.push(segment(mut v,s[start..s.len()].clone(),remember))
+            break
+        }
+        out.push(s[start..end + 2])
+        pos = end + 2
+    }
+    out
+}
+
+// A custom anchor can start matching a newly exposed segment boundary.
+// In that case use a single reversible token for the original field.
+priv fn mask(mut v: Vault, s: str, remember: bool) -> str {
+    let before = v.current.len()
+    let masked = pass_once(mut v,s,remember)
+    if masked != s && !s.contains("<<GHOST_") && pass_once(mut v,masked,false) != masked {
+        v.current.truncate(before)
+        let t = token(mut v,s,"FIELD")
+        if remember { v.current.push(t.clone()) }
+        return t
+    }
+    masked
+}
+
+priv fn unmask(v: Vault, s: str) -> str {
+    let out = s.clone()
+    if !s.contains("<<GHOST_") { return out }
+    for i in 0..v.tokens.len() {
+        if v.current.contains(v.tokens[i]) { out = out.replace(v.tokens[i], v.secrets[i]) }
+    }
+    out
+}
+
+test "overlap and adjacency" {
+    let v = vault(["aba","bab","XYZ"])?
+    let s = "ababaXYZ test@example.com Bearer abcdef sk-123456"
+    let m = mask(mut v,s,true)
+    assert !m.contains("aba") && !m.contains("XYZ") && !m.contains("@") && !m.contains("abcdef") && !m.contains("123456")
+    assert mask(mut v,m,false) == m
+    assert unmask(v,m) == s
+}

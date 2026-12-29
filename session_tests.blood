@@ -1,0 +1,119 @@
+namespace ghost
+
+priv fn fixture() -> Policy {
+    Policy { allow: ["read","delete","echo"], deny: [], destructive: ["delete"], read_only: false,
+        require_approval: true, approvals: [], prefixes: ["/work"], path_keys: ["file"],
+        calls: 2, per_minute: 1, patterns: ["ID-[0-9]{5}"], returns: ["/result/content/0/text"] }
+}
+
+test "deny precedence exact one use approval and sliding window" {
+    let p = fixture()
+    let state = Session {}
+    let x = parse(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete","arguments":{"path":"/work/x"}}}"#)?
+    assert decision(mut state,p,x,0) == "approval_required"
+    p.approvals.push(Approval { name: "delete", arguments: parse(r#"{"path":"/work/x"}"#)? })
+    p.deny.push("delete")
+    assert decision(mut state,p,x,0) == "deny"
+    p.deny.clear()
+    p.read_only = true
+    assert decision(mut state,p,x,0) == "deny"
+    p.read_only = false
+    assert decision(mut state,p,x,0) == "approve"
+    assert decision(mut state,p,x,59999999999) == "rate"
+    assert decision(mut state,p,x,60000000000) == "approval_required"
+    p.require_approval = false
+    assert decision(mut state,p,x,60000000000) == "allow"
+    assert decision(mut state,p,x,120000000000) == "budget"
+}
+
+test "nested path traversal and prefix siblings" {
+    let p = fixture()
+    for s in ["/work/../secret","/work2/x","./work","/work/./x","/work/<<GHOST_EMAIL_1>>"] {
+        assert !path_ok(s,p)
+    }
+    assert !paths(parse(r#"{"deep":[{"file":["/work/ok","/escape"]}]}"#)?,p,false)
+    assert paths(parse(r#"{"paths":["/work","/work/ok"]}"#)?,p,false)
+}
+
+test "replay is deterministic and diff ignores wall time and latency" {
+    let p = fixture()
+    let x = parse(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read"}}"#)?
+    let events: Vec<Event> = []
+    for t in [0u64,1u64,60000000000u64,120000000000u64] {
+        events.push(Event { timestamp_ns: 9, elapsed_ns: t, call: x.clone(), redacted: false,
+            decision: "allow", latency_ns: 7, status: "forwarded" })
+    }
+    let a = replay(events,p)
+    assert a[1].decision == "rate" && a[3].decision == "budget"
+    assert diff(a,replay(events,p)) == ""
+    let b = replay(events,p)
+    b[0].timestamp_ns = 99
+    b[0].latency_ns = 88
+    assert diff(a,b) == ""
+    p.calls = 0
+    let d = diff(a,replay(events,p))
+    assert d.starts_with("1 - allow") && d == diff(a,replay(events,p))
+    assert diff(a,[]).contains("+ missing")
+}
+
+test "stdio handshake deny redaction selective return and replay" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed } {
+            std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#)
+            std.sys.Stdio.Capture.feed_text("\n")
+            std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            std.sys.Stdio.Capture.feed_text("\n")
+            std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"delete","arguments":{}}}"#)
+            std.sys.Stdio.Capture.feed_text("\n")
+            std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"text":"a\u0040b.com ID-12345"}}}"#)
+            std.sys.Stdio.Capture.feed_text("\n")
+            proxy(["python3","tests/mock.py"],fixture(),"audit")?
+            let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+            assert lines.len() == 4
+            assert lines[1].contains("approval_required")
+            assert !lines[2].contains("@")
+            let result = field(parse(lines[3])?,"result")
+            assert string(result,"other") == "<<GHOST_EMAIL_1>> <<GHOST_CUSTOM_2>>"
+            assert string(field(result,"content").at(0)?,"text") == "a@b.com ID-12345"
+            let data = std.sys.Fs.read_text("audit")?
+            assert !data.contains("@") && !data.contains("ID-12345")
+            let events = load("audit")?
+            assert events.len() == 4 && diff(events,replay(events,fixture())) == ""
+            std.sys.write_text("audit",data.replace("allow","deny"))?
+            assert (try load("audit")).is_err()
+        }
+    }
+}
+
+test "reject duplicate keys, forged tokens and stale return values" {
+    let p = fixture()
+    let v = vault(p.patterns)?
+    let forged = parse(r#"{"text":"<<GHOST_EMAIL_1>>"}"#)?
+    let dup = parse(r#"{"name":"read","name":"delete"}"#)?
+    assert (try transform(mut v,dup,p,"",true)).is_err()
+    assert (try transform(mut v,forged,p,"",true)).is_err()
+    let x = parse(r#"{"api_key":"opaque-value","note":"alice@example.com"}"#)?
+    let safe = transform(mut v,x,p,"",true)?
+    assert !safe.contains("opaque-value") && !safe.contains("@")
+    let reply = parse(r#"{"result":{"content":[{"text":"<<GHOST_EMAIL_2>>"}],"content/0/text":"<<GHOST_EMAIL_2>>"}}"#)?
+    let restored = parse(transform(mut v,reply,p,"",false)?)?
+    assert string(field(restored,"result"),"content/0/text") == "<<GHOST_EMAIL_2>>"
+    assert restored.encode().contains("alice@example.com")
+    v.current.clear()
+    assert !transform(mut v,reply,p,"",false)?.contains("@")
+}
+
+test "PEM fragments stay hidden including multiline body" {
+    let v = vault([])?
+    let text = "-----BEGIN RSA PRIVATE KEY-----\nprivate-body\n-----END RSA PRIVATE KEY-----"
+    let safe = mask(mut v,text,true)
+    assert !safe.contains("private-body") && !safe.contains("PRIVATE")
+    assert unmask(v,safe) == text
+}
+
+test "a new segment boundary cannot change the second pass" {
+    let v = vault(["abc$","XYZ"])?
+    let m = mask(mut v,"abcXYZ",true)
+    assert mask(mut v,m,false) == m
+    assert unmask(v,m) == "abcXYZ"
+}

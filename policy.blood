@@ -1,0 +1,128 @@
+namespace ghost
+
+@derive(std.Json)
+priv struct Approval { name: str, arguments: std.json.Value }
+
+@derive(std.Json)
+priv struct Policy {
+    allow: Vec<str>,
+    deny: Vec<str>,
+    destructive: Vec<str>,
+    read_only: bool,
+    require_approval: bool,
+    approvals: Vec<Approval>,
+    prefixes: Vec<str>,
+    path_keys: Vec<str>,
+    calls: u64,
+    per_minute: u64,
+    patterns: Vec<str>,
+    returns: Vec<str>,
+}
+
+priv struct Session {
+    times: Vec<u64> = [],
+    used: Vec<u64> = [],
+}
+
+priv fn path_ok(s: str, p: Policy) -> bool {
+    if !s.starts_with("/") || s.contains("\\") || s.contains("\0") || s.contains("<<GHOST_") { return false }
+    for part in s.split("/") { if part == ".." || part == "." { return false } }
+    for root in p.prefixes {
+        if root.starts_with("/") && (root == "/" || s == root || s.starts_with("$root/")) { return true }
+    }
+    false
+}
+
+priv fn paths(v: std.json.Value, p: Policy, is_path: bool) -> bool {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() { if !paths(items.get(i),p,is_path) { return false } }
+            true
+        },
+        .Object { keys, values } => {
+            if is_path { return false }
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                let lower = std.text.ascii_lower_str(k)
+                let flagged = lower.ends_with("path") || lower.ends_with("paths") || p.path_keys.contains(k)
+                if !paths(values.get(i),p,flagged) { return false }
+            }
+            true
+        },
+        .Str { value } => !is_path || path_ok(value,p),
+        _ => !is_path,
+    }
+}
+
+priv fn gate(blocked: bool, requires_approval: bool, approved: bool, spent: u64, limit: u64, throttled: bool) -> str {
+    if blocked { return "deny" }
+    if spent >= limit { return "budget" }
+    if throttled { return "rate" }
+    if requires_approval && !approved { return "approval_required" }
+    if requires_approval { "approve" } else { "allow" }
+}
+
+priv fn dispatch(decision: str) -> bool { decision == "allow" || decision == "approve" }
+
+priv fn decide(mut state: Session, p: Policy, call: std.json.Value, now: u64) -> str {
+    let params = field(call,"params")
+    let name = string(params,"name")
+    let args = field(params,"arguments")
+    let destructive = p.destructive.contains(name)
+    let blocked = name.is_empty() || name.contains("<<GHOST_") || !p.allow.contains(name) ||
+        p.deny.contains(name) || (p.read_only && destructive) ||
+        (params.get_view("arguments").is_some() && !args.is_object()) || !paths(args,p,false)
+    let ticket = p.approvals.len()
+    for i in 0..p.approvals.len() {
+        if !state.used.contains(i) && p.approvals[i].name == name &&
+            p.approvals[i].arguments == args && !args.encode().contains("<<GHOST_") {
+            ticket = i
+            break
+        }
+    }
+    let count: u64 = 0
+    for t in state.times { if now < t || now - t < 60000000000 { count += 1 } }
+    let result = gate(blocked, destructive && p.require_approval, ticket < p.approvals.len(),
+        state.times.len(), p.calls, count >= p.per_minute)
+    if dispatch(result) {
+        state.times.push(now)
+        if result == "approve" { state.used.push(ticket) }
+    }
+    result
+}
+
+// Validate the schema before decoding so duplicate members cannot override a rule.
+priv fn unique_fields(x: std.json.Value) fails { Invalid } {
+    match x {
+        .Object { keys, values } => {
+            let seen: Set<str> = Set.new()
+            for i in 0..keys.len() {
+                if !seen.insert(keys.get(i).clone()) { fail Invalid {} }
+                unique_fields(values.get(i))?
+            }
+        },
+        .List { items } => { for i in 0..items.len() { unique_fields(items.get(i))? } },
+        _ => (),
+    }
+}
+
+priv fn parse_policy(data: str) -> Policy fails { Invalid } {
+    let x = parse(data)?
+    unique_fields(x)?
+    let keys = ["allow","deny","destructive","read_only","require_approval","approvals",
+                "prefixes","path_keys","calls","per_minute","patterns","returns"]
+    if x.len() != keys.len() { fail Invalid {} }
+    for k in keys { if x.get_view(k).is_none() { fail Invalid {} } }
+    let p = std.json.decode<Policy>(data) catch { _ => { fail Invalid {} } }
+    for root in p.prefixes {
+        if !path_ok(root,p) || root.contains("//") || (root != "/" && root.ends_with("/")) { fail Invalid {} }
+    }
+    for path in p.returns {
+        if !path.starts_with("/result/") || path.replace("~0","").replace("~1","").contains("~") { fail Invalid {} }
+    }
+    for a in p.approvals {
+        if a.name.is_empty() || (!a.arguments.is_object() && !a.arguments.is_null()) { fail Invalid {} }
+    }
+    let _ = vault(p.patterns)?
+    p
+}
